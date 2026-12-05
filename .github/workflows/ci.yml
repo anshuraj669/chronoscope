@@ -1,0 +1,46 @@
+name: ci
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install -e '.[test]'
+
+      # unit tests (the qcc compile tests skip without the QNX SDP)
+      - run: pytest -q
+
+      # schedulability gate: every example must pass the analysis, except the
+      # one that demonstrates priority inversion, which must FAIL it
+      - name: analysis gate
+        run: |
+          for f in examples/three_tasks.yaml examples/car_controller.yaml examples/brake_by_wire.yaml \
+                   examples/codelab/drone_1_tasks.yaml examples/codelab/drone_2_server.yaml; do
+            chronoscope analyze "$f"
+          done
+          for f in examples/brake_by_wire_fixed_prio.yaml examples/codelab/drone_3_no_inheritance.yaml; do
+            if chronoscope analyze "$f"; then echo "expected $f to be unschedulable"; exit 1; fi
+          done
+
+      # verification gate on recorded QNX traces: the target must agree with
+      # the analysis (exit 0) and the inversion demo must be caught (exit 1)
+      - name: trace verification gate
+        run: |
+          chronoscope verify examples/brake_by_wire.yaml examples/traces/brake_by_wire.trace.txt.xz
+          chronoscope verify examples/codelab/drone_2_server.yaml examples/traces/drone.trace.txt.xz
+          if chronoscope verify examples/brake_by_wire_fixed_prio.yaml examples/traces/brake_by_wire_fixed.trace.txt.xz; then
+            echo "expected the fixed-priority trace to be rejected"; exit 1
+          fi
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: chronoscope-reports
+          path: build/*.report.*

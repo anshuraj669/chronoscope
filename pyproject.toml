@@ -1,0 +1,24 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "chronoscope"
+version = "0.3.0"
+description = "Prove a QNX 8.0 real-time design meets its deadlines: analysis -> generated code -> kernel-trace verification"
+readme = "README.md"
+license = "Apache-2.0"
+requires-python = ">=3.10"
+dependencies = ["pyyaml>=6"]
+
+[project.optional-dependencies]
+test = ["pytest>=8"]
+
+[project.scripts]
+chronoscope = "chronoscope.cli:main"
+
+[tool.setuptools]
+packages = ["chronoscope"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

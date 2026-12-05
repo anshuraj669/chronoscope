@@ -1,0 +1,15 @@
+# Codelab step 1: three periodic tasks of a quadcopter flight controller.
+system:
+  name: drone_tasks
+  duration_s: 3
+
+tasks:
+  - name: attitude_ctrl    # stabilise roll/pitch/yaw
+    period: 5
+    wcet: 1
+  - name: position_ctrl    # hold position, produce attitude setpoints
+    period: 20
+    wcet: 4
+  - name: telemetry        # send state to the ground station
+    period: 50
+    wcet: 6

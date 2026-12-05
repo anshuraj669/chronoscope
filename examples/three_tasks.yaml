@@ -1,0 +1,12 @@
+# Minimal task set used to validate the trace pipeline.
+# U = 0.6. Without jitter R = 2 / 7 / 19 ms; with the 1 ms QNX tick R = 3 / 8 / 20 ms.
+# Priorities sit above QNX system daemons (21) so the OS does not preempt them.
+system:
+  name: three_tasks
+  cpu: 0
+  duration_s: 2
+
+tasks:
+  - { name: ctrl,   period: 10, wcet: 2,  priority: 50 }
+  - { name: fusion, period: 25, wcet: 5,  priority: 40 }
+  - { name: log,    period: 50, wcet: 10, priority: 30 }

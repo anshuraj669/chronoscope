@@ -1,0 +1,30 @@
+# Codelab step 3: the same system, with priority inheritance switched off
+# on the SPI driver (_NTO_CHF_FIXED_PRIORITY). Spot the priority inversion.
+system:
+  name: drone_fixed
+  duration_s: 3
+
+servers:
+  - name: spi_bus          # reads the IMU, writes the flash log
+    priority: 30
+    inherit: false
+
+tasks:
+  - name: attitude_ctrl
+    period: 5
+    wcet: 0.8
+    calls:
+      - {server: spi_bus, wcet: 0.2}    # read the IMU
+  - name: position_ctrl
+    period: 20
+    wcet: 4
+  - name: telemetry
+    period: 50
+    wcet: 4
+    calls:
+      - {server: spi_bus, wcet: 2}      # write a 2 ms log block to flash
+
+chains:
+  - name: setpoint         # position -> attitude: how old is the setpoint?
+    tasks: [position_ctrl, attitude_ctrl]
+    deadline: 40

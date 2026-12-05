@@ -1,0 +1,42 @@
+# The brake_by_wire system with priority inheritance switched OFF on the
+# CAN-bus driver (_NTO_CHF_FIXED_PRIORITY). Every call is served at the
+# driver's own priority 30, so while brake_ctrl waits for the bus, any task
+# above 30 can run first: priority inversion. Chronoscope's analysis names the
+# tasks that can cause it and the trace shows it happening.
+system:
+  name: brake_by_wire_fixed
+  cpu: 0
+  duration_s: 3
+
+servers:
+  - name: can_bus
+    priority: 30
+    inherit: false         # _NTO_CHF_FIXED_PRIORITY: always serve at priority 30
+
+tasks:
+  - name: brake_ctrl       # read wheel speeds, command calipers
+    period: 5
+    wcet: 0.5
+    calls:
+      - {server: can_bus, wcet: 0.2}
+  - name: stability
+    period: 10
+    wcet: 1.2
+  - name: sensor_fusion
+    period: 20
+    wcet: 2.5
+    calls:
+      - {server: can_bus, wcet: 0.5}
+  - name: lane_keep
+    period: 25
+    wcet: 4
+  - name: telemetry        # flushes a log frame over the bus
+    period: 100
+    wcet: 5
+    calls:
+      - {server: can_bus, wcet: 2.0}
+
+chains:
+  - name: steering         # camera/radar fusion -> lane keeping
+    tasks: [sensor_fusion, lane_keep]
+    deadline: 60

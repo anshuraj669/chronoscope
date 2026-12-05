@@ -1,0 +1,46 @@
+# Brake-by-wire controller sharing one CAN-bus driver.
+#
+# can_bus is a single-threaded QNX server (MsgReceive/MsgReply). Every task that
+# talks to the bus sends it a message; the driver does the work at the
+# caller's priority thanks to QNX priority inheritance. telemetry's 2 ms log
+# flush can still hold the driver when brake_ctrl needs it: that is blocking,
+# bounded by the analysis (column B).
+#
+# See brake_by_wire_fixed_prio.yaml for the same system with priority
+# inheritance switched off.
+system:
+  name: brake_by_wire
+  cpu: 0
+  duration_s: 3
+
+servers:
+  - name: can_bus
+    priority: 30           # idle priority; inherits the caller's while serving
+
+tasks:
+  - name: brake_ctrl       # read wheel speeds, command calipers
+    period: 5
+    wcet: 0.5
+    calls:
+      - {server: can_bus, wcet: 0.2}
+  - name: stability
+    period: 10
+    wcet: 1.2
+  - name: sensor_fusion
+    period: 20
+    wcet: 2.5
+    calls:
+      - {server: can_bus, wcet: 0.5}
+  - name: lane_keep
+    period: 25
+    wcet: 4
+  - name: telemetry        # flushes a log frame over the bus
+    period: 100
+    wcet: 5
+    calls:
+      - {server: can_bus, wcet: 2.0}
+
+chains:
+  - name: steering         # camera/radar fusion -> lane keeping
+    tasks: [sensor_fusion, lane_keep]
+    deadline: 60

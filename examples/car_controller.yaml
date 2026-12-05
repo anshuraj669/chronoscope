@@ -1,0 +1,27 @@
+# Simplified vehicle controller (illustrative numbers, not from a real ECU).
+# Priorities are assigned automatically (deadline-monotonic).
+system:
+  name: car_controller
+  cpu: 0
+  duration_s: 3
+
+tasks:
+  - name: brake_ctrl        # brake-by-wire control loop
+    period: 5
+    wcet: 0.8
+  - name: stability         # yaw/ESC estimation
+    period: 10
+    wcet: 1.5
+  - name: sensor_fusion     # radar + camera object list
+    period: 20
+    wcet: 3.0
+  - name: lane_keep         # lateral control
+    period: 25
+    wcet: 4.0
+  - name: adaptive_cruise   # longitudinal planning
+    period: 40
+    wcet: 5.0
+    deadline: 30
+  - name: telemetry         # logging / diagnostics uplink
+    period: 100
+    wcet: 8.0
