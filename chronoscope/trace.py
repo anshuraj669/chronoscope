@@ -40,6 +40,7 @@ class Segment:
     pid: int
     tid: int
     prio: int
+    cpu: int = 0
 
     @property
     def idle(self) -> bool:
@@ -110,7 +111,7 @@ def parse_text(text: str) -> Trace:
                 prev.end = t
                 if prev.end > prev.start:
                     timelines.setdefault(cpu, Timeline()).segments.append(prev)
-            open_seg[cpu] = Segment(t, t, int(r[3]), int(r[4]), int(r[5]))
+            open_seg[cpu] = Segment(t, t, int(r[3]), int(r[4]), int(r[5]), cpu)
             last_t[cpu] = t
             continue
         u = _USR.match(line)

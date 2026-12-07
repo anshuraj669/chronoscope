@@ -4,4 +4,4 @@ Pipeline: tasks.yaml -> response-time analysis -> generated QNX C program ->
 run on target under tracelogger -> parse kernel trace -> predicted vs measured.
 """
 
-__version__ = "0.3.0"
+__version__ = "0.4.0"

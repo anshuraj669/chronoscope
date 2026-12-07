@@ -24,6 +24,7 @@ CATEGORIES = [
     ("late", "release delay", "CPU idle or lower-priority work before the job got going"),
     ("hp_sys", "other QNX threads", "at or above the task's priority; not in the model"),
     ("inv", "priority inversion", "lower-priority work while the task waited for a server"),
+    ("remote", "remote server", "waiting for a server on another CPU, which runs other modelled work"),
 ]
 
 _SEVERITY = {"FAIL": 0, "MISS-CONFIRMED": 1, "OVERRUN": 2, "MISS-NOT-SEEN": 3,
@@ -42,6 +43,9 @@ def build_data(analysis: Analysis, report: Report) -> dict:
     servers = {s.index: s.name for s in system.servers}
     task_pid = next(iter(trace.task_threads.values()), (None, None))[0]
 
+    mc = system.multicore
+    sfx = (lambda cpu: f" · CPU {cpu}") if mc else (lambda cpu: "")
+
     def row_of(seg) -> str | None:
         th = (seg.pid, seg.tid)
         if th in ix.thread_task:
@@ -51,8 +55,8 @@ def build_data(analysis: Analysis, report: Report) -> dict:
         if seg.idle:
             return None
         if seg.pid == KERNEL_PID:
-            return "QNX kernel"
-        return "other threads"
+            return "QNX kernel" + sfx(seg.cpu)
+        return "other threads" + sfx(seg.cpu)
 
     def who(seg, client=None) -> str:
         th = (seg.pid, seg.tid)
@@ -67,8 +71,12 @@ def build_data(analysis: Analysis, report: Report) -> dict:
             return "keep-warm spinner"
         return f"pid {seg.pid} tid {seg.tid}"
 
-    rows = [t.name for t in system.by_priority()] + [s.name for s in system.servers] \
-        + ["QNX kernel", "other threads"]
+    rows, row_cpu = [], []
+    for cpu in system.cpus:
+        for r in ([t.name for t in system.on_cpu(cpu)] + [s.name for s in system.servers if s.cpu == cpu]
+                  + ["QNX kernel" + sfx(cpu), "other threads" + sfx(cpu)]):
+            rows.append(r)
+            row_cpu.append(cpu)
     prio_of = {t.name: t.priority for t in system.tasks}
     prio_of.update({s.name: s.priority for s in system.servers})
 
@@ -83,7 +91,8 @@ def build_data(analysis: Analysis, report: Report) -> dict:
             "jobs": v.n, "misses": v.misses, "verdict": v.verdict,
             "max": {c: round(getattr(v, f"max_{a}"), 3) for c, a in
                     [("hp_task", "hp_task"), ("blocked", "blocked"), ("inv", "inversion"),
-                     ("hp_sys", "hp_sys"), ("late", "late")]},
+                     ("hp_sys", "hp_sys"), ("late", "late"), ("remote", "remote")]},
+            "cpu": v.cpu,
         }
         tasks.append(entry)
         if worst is None:
@@ -97,28 +106,29 @@ def build_data(analysis: Analysis, report: Report) -> dict:
 
         def add(seg, lo, hi, cat, client=None):
             row = row_of(seg)
-            if row is None or hi <= lo:
+            if row is None or hi <= lo or row not in rows:
                 return
             segs.append([rows.index(row), _ms(trace, lo - rel), _ms(trace, hi - rel), cat,
                          who(seg, client), seg.prio])
 
         def plain(lo_c, hi_c, cat):
-            for seg, _c in ix.tl.overlap(lo_c, hi_c):
-                lo, hi = max(lo_c, seg.start), min(hi_c, seg.end)
-                pieces = ix.client_at(seg, lo, hi)
-                if pieces is None:
-                    add(seg, lo, hi, cat)
-                else:
-                    for client, pa, pb in pieces:
-                        add(seg, pa, pb, cat, client)
+            for cpu in system.cpus:
+                for seg, _c in ix.tls[cpu].overlap(lo_c, hi_c):
+                    lo, hi = max(lo_c, seg.start), min(hi_c, seg.end)
+                    pieces = ix.client_at(seg, lo, hi)
+                    if pieces is None:
+                        add(seg, lo, hi, cat)
+                    else:
+                        for client, pa, pb in pieces:
+                            add(seg, pa, pb, cat, client)
 
-        plain(a, worst.window_start, "outside")
+        # everything on every CPU in grey, then what made up the job on top
+        plain(a, b, "outside")
         for cat, seg, lo, hi in ix.attribute(task, worst.k, worst.window_start, worst.end):
             sums[cat] += trace.ms(hi - lo)
             pieces = ix.client_at(seg, lo, hi)
             client = pieces[0][0] if pieces else None
             add(seg, lo, hi, cat, client)
-        plain(worst.end, b, "outside")
 
         releases = []
         for t in system.tasks:
@@ -145,7 +155,8 @@ def build_data(analysis: Analysis, report: Report) -> dict:
         "result": _result(report), "jitter": report.jitter_ms, "clock": report.clock_period_ms,
         "calibration": report.calibration, "scale": report.scale,
         "servers": [{"name": s.name, "prio": s.priority, "inherit": s.inherit} for s in system.servers],
-        "rows": rows, "row_prio": [prio_of.get(r) for r in rows],
+        "rows": rows, "row_prio": [prio_of.get(r) for r in rows], "row_cpu": row_cpu,
+        "multicore": mc, "cpus": system.cpus,
         "tasks": tasks, "gantt": gantts, "chains": chains, "findings": report.findings(),
         "categories": [{"key": k, "label": l, "help": h} for k, l, h in CATEGORIES],
         "focus": focus["name"] if focus else None,
@@ -166,6 +177,10 @@ def _result(r: Report) -> dict:
     if over:
         return {"status": "warning", "title": "Scheduling as modelled",
                 "text": "Some jobs ran longer or started later than declared on this platform."}
+    if r.wcet_suggestions():
+        return {"status": "warning", "title": "Within prediction, over budget",
+                "text": "Every job met its predicted response time, but measured execution exceeded "
+                        "the declared WCET of " + ", ".join(r.wcet_suggestions()) + "."}
     return {"status": "good", "title": "Verified",
             "text": "The target behaves as the analysis predicts."}
 
@@ -195,7 +210,7 @@ _TEMPLATE = r"""<!DOCTYPE html>
   --page: #f9f9f9; --surface-1: #ffffff; --text-primary: #191919; --text-secondary: #666666;
   --grid: #e7e7e7; --axis: #c2c2c2; --border: rgba(11,11,11,0.10); --neutral: #d6d6d6;
   --c-own: #257de0; --c-hp_task: #f47230; --c-blocked: #00b894; --c-late: #f2a600;
-  --c-hp_sys: #ee7fac; --c-inv: #008a17;
+  --c-hp_sys: #ee7fac; --c-inv: #008a17; --c-remote: #6a4ce2;
   --good: #0aac23; --warning: #fbb315; --serious: #f18a59; --critical: #dc3c3d;
   --good-text: #006c10;
 }
@@ -205,7 +220,7 @@ _TEMPLATE = r"""<!DOCTYPE html>
     --page: #0b0b0b; --surface-1: #191919; --text-primary: #efefef; --text-secondary: #9c9c9c;
     --grid: #303030; --axis: #474747; --border: rgba(255,255,255,0.10); --neutral: #3a3a3a;
     --c-own: #338ced; --c-hp_task: #e76624; --c-blocked: #00a888; --c-late: #d28e05;
-    --c-hp_sys: #e24d8b; --c-inv: #0aac23; --good-text: #53c556;
+    --c-hp_sys: #e24d8b; --c-inv: #0aac23; --c-remote: #9887ef; --good-text: #53c556;
   }
 }
 :root[data-theme="dark"] .viz-root {
@@ -213,7 +228,7 @@ _TEMPLATE = r"""<!DOCTYPE html>
   --page: #0b0b0b; --surface-1: #191919; --text-primary: #efefef; --text-secondary: #9c9c9c;
   --grid: #303030; --axis: #474747; --border: rgba(255,255,255,0.10); --neutral: #3a3a3a;
   --c-own: #338ced; --c-hp_task: #e76624; --c-blocked: #00a888; --c-late: #d28e05;
-  --c-hp_sys: #e24d8b; --c-inv: #0aac23; --good-text: #53c556;
+  --c-hp_sys: #e24d8b; --c-inv: #0aac23; --c-remote: #9887ef; --good-text: #53c556;
 }
 * { box-sizing: border-box; }
 body { margin: 0; }
@@ -330,7 +345,7 @@ function niceStep(range, target) {
 const hdr = document.createElement('header');
 const scale = Object.entries(D.scale || {}).map(([k, v]) => `${k} ×${v}`).join(', ');
 hdr.innerHTML = `<h1>Chronoscope report: ${esc(D.system)}</h1>
-  <div class="sub">${esc(D.source)} · CPU ${D.cpu} · release jitter ${fmt(D.jitter, 2)} ms`
+  <div class="sub">${esc(D.source)} · ${D.multicore ? `CPUs ${D.cpus.join(', ')} (partitioned)` : `CPU ${D.cpu}`} · release jitter ${fmt(D.jitter, 2)} ms`
   + (D.clock ? ` (target clock period ${fmt(D.clock, 3)} ms)` : '')
   + (scale ? ` · fault injection: ${esc(scale)}` : '') + `</div>`;
 app.appendChild(hdr);
@@ -470,9 +485,15 @@ function drawGantt() {
   if (!predEnd) ref(t.D, `deadline ${fmt(t.D)}`, 'var(--critical)', 'start');
   else text(svg, X(t.D) + 4, 52, '= deadline', {class: 'primary', 'font-size': 11});
   // rows
+  let prevCpu = null;
   rows.forEach(({r, i}, n) => {
     const y = top + n * rowH;
     if (n % 2 === 0) el('rect', {x: L, y, width: W - L - R, height: rowH, fill: 'var(--grid)', opacity: 0.35}, svg);
+    if (D.multicore && D.row_cpu[i] !== prevCpu) {
+      if (prevCpu !== null) el('line', {x1: 0, x2: W - R, y1: y, y2: y, stroke: 'var(--axis)', 'stroke-width': 1}, svg);
+      text(svg, 0, y + rowH / 2 + 4, `CPU ${D.row_cpu[i]}`, {class: 'primary', 'font-weight': 600});
+      prevCpu = D.row_cpu[i];
+    }
     const lab = text(svg, L - 12, y + rowH / 2 + 4, r, {'text-anchor': 'end', class: r === focus ? 'primary' : '',
       'font-weight': r === focus ? 600 : 400});
     if (D.row_prio[i] !== null && D.row_prio[i] !== undefined) {

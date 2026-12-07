@@ -1,6 +1,6 @@
 # Codelab: prove a QNX flight controller meets its deadlines
 
-**Duration:** about 45 minutes · **Level:** intermediate · **You need:** Linux
+**Duration:** about 60 minutes · **Level:** intermediate · **You need:** Linux
 host, QNX SDP 8.0, no hardware
 
 You will describe a small quadcopter flight controller as periodic tasks,
@@ -301,10 +301,90 @@ agrees. `.github/workflows/ci.yml` in this repository runs the analysis on
 every example and verifies the recorded traces, failing the build if a change
 breaks a deadline, and uploads the HTML reports.
 
+## 9. Bring your own code (8 min)
+
+So far the program was generated. Now verify real code: `examples/instrumented/flight.c`
+is a hand-written controller for the same task set (`flight.yaml`): an IMU burst
+read through the SPI driver, a complementary filter, PID loops and a motor mixer,
+a Kalman filter, and a CRC-checked flash log.
+
+Generate the header for your task set:
+
+```bash
+chronoscope header examples/instrumented/flight.yaml -o build/flight
+```
+
+It holds the task table and a small runtime. Each task thread needs four calls:
+
+```c
+#define CHRONO_IMPLEMENTATION          // in one .c file only
+#include "chrono_flight.h"
+
+chrono_task_t t;
+chrono_task_start(&t, CHRONO_TASK_attitude_ctrl);   // priority 60, CPU, 5 ms timer
+while (chrono_next_job(&t) >= 0) {                  // waits for the next release
+    ... your code ...
+    chrono_job_end(&t);
+}
+```
+
+The SPI server thread calls `chrono_server_start(CHRONO_SERVER_spi_bus)` for its
+channel and brackets each request with `chrono_serve_begin/end`; clients bracket
+`MsgSend()` with `chrono_call_begin/end`. Build it against the header, run it, verify:
+
+```
+$ chronoscope run examples/instrumented/flight.yaml --source examples/instrumented/flight.c --host $HOST --known-hosts $K --keep-warm
+task             jobs  R_pred   R_max   R_avg      C  C_obs hp_task  block   inv hp_sys  late miss  verdict
+attitude_ctrl     600    4.00    0.89    0.63   1.00   0.42    0.00   0.00  0.00   0.03  0.48    0  PASS
+position_ctrl     150    9.00    2.34    1.46   4.00   1.62    0.42   0.00  0.00   0.04  0.48    0  PASS
+telemetry          60   14.00    3.54    3.01   6.00   2.08    1.05   0.00  0.00   0.02  0.46    0  PASS
+
+Findings:
+  - Measured execution stayed within every WCET budget (worst job: attitude_ctrl 42%, position_ctrl 41%, telemetry 35%).
+```
+
+`C_obs` is now your code's measured execution time. Make the IMU burst bigger:
+change `#define IMU_BURST 640` to `2400` in `flight.c` and run again:
+
+```
+attitude_ctrl     600    4.00    1.91    1.03   1.00   1.52    0.00   0.16  0.00   0.04  0.39    0  PASS
+  - Observed execution times exceed the model (WCET per job incl. server work): attitude_ctrl 1 -> 1.55 ms.
+  - With the observed values the task set is still schedulable.
+RESULT: OK - every job within its predicted response time, but measured execution exceeded the declared WCET of attitude_ctrl; update the task set (see findings)
+```
+
+attitude_ctrl now needs 1.52 ms, more than its 1 ms budget. This run still met
+every predicted response time (the analysis assumes the worst alignment, which
+this run never hit), but the design's numbers are wrong. The report tells you
+the `wcet` to put in the YAML (1.55) and that the system stays schedulable
+with it.
+
+## 10. Use both CPUs (5 min)
+
+QNX 8 is built for multicore. Give tasks and servers a `cpu:`
+(`examples/multicore_brake_by_wire.yaml` puts the CAN driver, sensor fusion and
+telemetry on CPU 1, the control loops on CPU 0):
+
+```
+$ chronoscope analyze examples/multicore_brake_by_wire.yaml
+task             cpu prio       T       C       D      B  remote       R   slack  C headroom  verdict
+brake_ctrl         0   60    5.00    0.70    5.00   0.00    2.20    3.70    1.30+     260.0%  ok
+stability          0   59   10.00    1.20   10.00   0.00    0.00    2.70    7.30+     420.8%  ok
+sensor_fusion      1   58   20.00    3.00   20.00   2.00    0.00    6.40   13.60+     520.0%  ok
+```
+
+brake_ctrl's bus access is now a *remote call*: it waits on CPU 0 while the driver
+serves it on CPU 1 at priority 60. `remote` = its own 0.2 ms plus one telemetry
+request in progress (2 ms). stability no longer shares a CPU with the driver, so
+its push-through blocking is gone: 2.70 ms instead of 4.90. Run it and open the
+report: the timeline has a row group per CPU, and brake_ctrl's worst job shows
+the driver working for it on CPU 1.
+
 ## What's next
 
 - Change a `wcet` and see the headroom and the report change.
 - Describe your own system: tasks, the servers they talk to, the chains you care about.
+- Instrument your own QNX application with `chronoscope header` (step 9).
 - Run on a Raspberry Pi 5 (`arch: aarch64le`) for real-hardware numbers.
 
 **Recap:** you predicted response times with QNX-aware analysis, generated and

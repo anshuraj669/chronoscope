@@ -16,21 +16,27 @@ def analysis_text(a: Analysis, sens: dict[str, float] | None = None) -> str:
     n = len(s.tasks)
     src = "configured" if s.release_jitter is not None else "assumed default QNX tick; measured on target when verifying"
     srv = bool(s.servers)
+    mc = s.multicore
+    rem = any(r.remote for r in a.results)
     lines = [
         f"Task set '{s.name}': {n} tasks"
         + (f", {len(s.servers)} server{'s' if len(s.servers) > 1 else ''}" if srv else "")
-        + f" on CPU {s.cpu}",
+        + (f" on CPUs {', '.join(map(str, s.cpus))} (partitioned)" if mc else f" on CPU {s.cpu}"),
         f"Utilization U = {s.utilization:.3f}  (Liu-Layland bound for n={n}: {liu_layland_bound(n):.3f})",
         f"Release jitter J = {a.jitter:g} ms ({src})",
         "",
-        f"{'task':16}{'prio':>5}{'T':>8}{'C':>8}{'D':>8}" + (f"{'B':>7}" if srv else "")
+        f"{'task':16}" + (f"{'cpu':>4}" if mc else "") + f"{'prio':>5}{'T':>8}{'C':>8}{'D':>8}"
+        + (f"{'B':>7}" if srv else "") + (f"{'remote':>8}" if rem else "")
         + f"{'R':>8}{'slack':>8}" + (f"{'C headroom':>12}" if sens else "") + "  verdict",
     ]
     for r in a.results:
         t = r.task
-        row = f"{t.name:16}{t.priority:>5}{_f(t.period)}{_f(t.cost)}{_f(t.deadline)}"
+        row = (f"{t.name:16}" + (f"{t.cpu:>4}" if mc else "")
+               + f"{t.priority:>5}{_f(t.period)}{_f(t.cost)}{_f(t.deadline)}")
         if srv:
             row += _f(r.blocking, 7)
+        if rem:
+            row += _f(r.remote) if r.remote or r.response is not None else f"{'-':>8}"
         row += f"{_f(r.response)}{_f(r.slack)}"
         if sens:
             k = sens[t.name]
@@ -52,6 +58,9 @@ def analysis_text(a: Analysis, sens: dict[str, float] | None = None) -> str:
     if srv:
         lines.append("C includes the server work done for the task's calls; "
                      "B = worst blocking by lower-priority tasks holding a server.")
+    if rem:
+        lines.append("remote = worst time waiting for servers on other CPUs (included in R; the "
+                     "client's CPU is free meanwhile).")
     if sens:
         lines.append("C headroom: how much that task's own WCET may grow before any task misses.")
     if a.chains:
@@ -71,7 +80,8 @@ def _server_lines(a: Analysis) -> list[str]:
                    for t in s.by_priority() if any(c.server == sv.name for c in t.calls)]
         mode = (f"priority inheritance, ceiling {ceil[sv.name]}" if sv.inherit
                 else f"FIXED priority {sv.priority} (_NTO_CHF_FIXED_PRIORITY)")
-        out.append(f"server {sv.name}: {mode}; callers: {', '.join(callers) or 'none'}")
+        where = f" on CPU {sv.cpu}" if s.multicore else ""
+        out.append(f"server {sv.name}{where}: {mode}; callers: {', '.join(callers) or 'none'}")
     for r in a.results:
         if r.inversion:
             out.append(f"  PRIORITY INVERSION: while '{r.task.name}' (prio {r.task.priority}) waits "
@@ -90,6 +100,7 @@ def analysis_json(a: Analysis, sens: dict[str, float] | None = None) -> dict:
              "wcet_ms": r.task.wcet, "cost_ms": r.task.cost, "deadline_ms": r.task.deadline,
              "calls": [{"server": c.server, "wcet_ms": c.wcet} for c in r.task.calls],
              "blocking_ms": r.blocking, "inversion_by": list(r.inversion),
+             "cpu": r.task.cpu, "remote_ms": r.remote,
              "response_ms": r.response, "slack_ms": r.slack, "schedulable": r.schedulable,
              **({"wcet_headroom_factor": sens[r.task.name]} if sens else {})}
             for r in a.results
@@ -115,6 +126,7 @@ _VERDICT_HELP = {
 
 def report_text(r: Report) -> str:
     srv = any(t.blocking_ms or t.max_blocked or t.max_inversion for t in r.tasks)
+    mc = r.multicore
     lines = [f"Verification of '{r.system_name}'"
              + (f"  (scaled: {', '.join(f'{k}x{v:g}' for k, v in r.scale.items())})" if r.scale else "")]
     lines.append(f"analysis: {'schedulable' if r.schedulable_predicted else 'NOT schedulable'}"
@@ -122,13 +134,17 @@ def report_text(r: Report) -> str:
                  + (f" (target clock period {r.clock_period_ms:g} ms)" if r.clock_period_ms else "")
                  + (f";  work calibration {r.calibration:.1f} units/us" if r.calibration else ""))
     lines.append("")
-    lines.append(f"{'task':16}{'jobs':>5}{'R_pred':>8}{'R_max':>8}{'R_avg':>8}{'C':>7}{'C_obs':>7}"
+    lines.append(f"{'task':16}" + (f"{'cpu':>4}" if mc else "")
+                 + f"{'jobs':>5}{'R_pred':>8}{'R_max':>8}{'R_avg':>8}{'C':>7}{'C_obs':>7}"
                  f"{'hp_task':>8}" + (f"{'block':>7}{'inv':>6}" if srv else "")
+                 + (f"{'remote':>7}" if mc else "")
                  + f"{'hp_sys':>7}{'late':>6}{'miss':>5}  verdict")
     for t in r.tasks:
-        lines.append(f"{t.name:16}{t.n:>5}{_f(t.predicted_ms)}{_f(t.max_response)}{_f(t.avg_response)}"
+        lines.append(f"{t.name:16}" + (f"{t.cpu:>4}" if mc else "")
+                     + f"{t.n:>5}{_f(t.predicted_ms)}{_f(t.max_response)}{_f(t.avg_response)}"
                      f"{_f(t.wcet_ms, 7)}{_f(t.max_own, 7)}{_f(t.max_hp_task)}"
                      + (f"{_f(t.max_blocked, 7)}{_f(t.max_inversion, 6)}" if srv else "")
+                     + (_f(t.max_remote, 7) if mc else "")
                      + f"{_f(t.max_hp_sys, 7)}{_f(t.max_late, 6)}"
                      f"{t.misses:>5}  {t.verdict}")
     if r.chains:
@@ -153,6 +169,8 @@ def report_text(r: Report) -> str:
     if srv:
         lines.append("block = worst wait for a server busy with a lower-priority call (modelled as B);")
         lines.append("inv = worst time lower-priority threads ran while we waited for a server (priority inversion);")
+    if mc:
+        lines.append("remote = worst wait for a server on another CPU, spent on other modelled work there;")
     lines.append("hp_sys = worst preemption by other QNX threads at >= our priority (not modelled);")
     lines.append("late = worst release delay (timer tick, VM; J is modelled).")
     if r.chains:
@@ -174,6 +192,10 @@ def report_text(r: Report) -> str:
     elif over:
         res = ("OK (scheduling as modelled) - but jobs exceeded their declared WCET/jitter "
                "on this platform; see findings")
+    elif r.wcet_suggestions():
+        res = ("OK - every job within its predicted response time, but measured execution "
+               "exceeded the declared WCET of " + ", ".join(r.wcet_suggestions())
+               + "; update the task set (see findings)")
     else:
         res = "OK - the target behaves as the analysis predicts"
     lines.append("RESULT: " + res)
@@ -201,7 +223,8 @@ def report_json(r: Report) -> dict:
              "max_own_ms": t.max_own, "p99_own_ms": t.own_quantile(0.99),
              "max_hp_task_ms": t.max_hp_task, "max_blocked_ms": t.max_blocked,
              "modelled_blocking_ms": t.blocking_ms, "max_inversion_ms": t.max_inversion,
-             "max_hp_sys_ms": t.max_hp_sys, "max_late_ms": t.max_late,
+             "max_hp_sys_ms": t.max_hp_sys, "max_late_ms": t.max_late, "cpu": t.cpu,
+             "max_remote_ms": t.max_remote,
              "max_external_ms": t.max_external, "misses": t.misses, "verdict": t.verdict}
             for t in r.tasks
         ],

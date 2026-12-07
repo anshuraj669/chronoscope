@@ -1,0 +1,49 @@
+# The brake_by_wire system split over two CPUs (partitioned multicore).
+#
+# CPU 0 runs the control loops; CPU 1 runs the CAN-bus driver and the tasks
+# that use the bus most. brake_ctrl's bus access is now a *remote* call: it
+# suspends on CPU 0 while can_bus serves it on CPU 1 at brake_ctrl's priority
+# (QNX priority inheritance works across CPUs). The analysis adds that wait
+# (column 'remote') to brake_ctrl's response time and accounts for the
+# driver's work as interference on CPU 1.
+system:
+  name: mc_brake_by_wire
+  duration_s: 3
+
+servers:
+  - name: can_bus
+    priority: 30
+    cpu: 1
+
+tasks:
+  - name: brake_ctrl       # CPU 0, remote calls to the bus
+    period: 5
+    wcet: 0.5
+    cpu: 0
+    calls:
+      - {server: can_bus, wcet: 0.2}
+  - name: stability
+    period: 10
+    wcet: 1.2
+    cpu: 0
+  - name: lane_keep
+    period: 25
+    wcet: 4
+    cpu: 0
+  - name: sensor_fusion    # CPU 1, local calls
+    period: 20
+    wcet: 2.5
+    cpu: 1
+    calls:
+      - {server: can_bus, wcet: 0.5}
+  - name: telemetry
+    period: 100
+    wcet: 5
+    cpu: 1
+    calls:
+      - {server: can_bus, wcet: 2.0}
+
+chains:
+  - name: steering         # fusion on CPU 1 feeds lane keeping on CPU 0
+    tasks: [sensor_fusion, lane_keep]
+    deadline: 60

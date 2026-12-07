@@ -160,12 +160,90 @@ $ chronoscope sweep examples/car_controller.yaml --task lane_keep --host ... --k
   1.380  miss: adaptive_cruise           adaptive_cruise:12, telemetry:2
 ```
 
+## Verify your own code
+
+The generated program is for checking a design before any code exists. To check
+*your* QNX code against the same budget, generate an instrumentation header and
+put four calls into your task loops:
+
+```bash
+chronoscope header examples/instrumented/flight.yaml -o build/flight     # -> chrono_flight.h
+```
+
+```c
+#define CHRONO_IMPLEMENTATION          /* in exactly one .c file */
+#include "chrono_flight.h"
+
+static void *attitude_main(void *arg) {
+    chrono_task_t t;
+    chrono_task_start(&t, CHRONO_TASK_attitude_ctrl);   /* priority, CPU, release timer */
+    while (chrono_next_job(&t) >= 0) {
+        ... your control code ...
+        chrono_job_end(&t);
+    }
+    return NULL;
+}
+int main(int argc, char **argv) { chrono_init(&argc, argv); /* start your threads */ }
+```
+
+Server threads use `chrono_server_start()` (it creates the channel with or without
+priority inheritance, as the YAML says) and bracket each request with
+`chrono_serve_begin/end(server, chrono_client_of(&info))`; clients bracket
+`MsgSend()` with `chrono_call_begin/end()`. Then build, run and verify in one step:
+
+```
+$ chronoscope run examples/instrumented/flight.yaml --source examples/instrumented/flight.c --host ... --keep-warm
+task             jobs  R_pred   R_max   R_avg      C  C_obs hp_task  block   inv hp_sys  late miss  verdict
+attitude_ctrl     600    4.00    0.89    0.63   1.00   0.42    0.00   0.00  0.00   0.03  0.48    0  PASS
+position_ctrl     150    9.00    2.34    1.46   4.00   1.62    0.42   0.00  0.00   0.04  0.48    0  PASS
+telemetry          60   14.00    3.54    3.01   6.00   2.08    1.05   0.00  0.00   0.02  0.46    0  PASS
+setpoint chain: 599 samples, worst 20.89 ms (bound 33.00, budget 40)  PASS
+  - Measured execution stayed within every WCET budget (worst job: attitude_ctrl 42%, position_ctrl 41%, telemetry 35%).
+```
+
+[`examples/instrumented/flight.c`](examples/instrumented/flight.c) is a small
+hand-written flight controller (IMU over an SPI-bus server, complementary
+filter and PIDs, a Kalman filter, CRC'd flash logging); the only
+Chronoscope-specific lines in it are the `chrono_*` calls. When the code does not
+fit its budget, the verdict is OVERRUN and the report suggests the WCET to put in
+the YAML. `run --binary prog` runs an already-built program instead.
+
+## Multicore
+
+Pin tasks and servers to CPUs (partitioned scheduling); each CPU is analysed on
+its own, and a call to a server on another CPU is a **remote call**:
+
+```yaml
+servers:
+  - {name: can_bus, priority: 30, cpu: 1}
+tasks:
+  - {name: brake_ctrl, period: 5, wcet: 0.5, cpu: 0, calls: [{server: can_bus, wcet: 0.2}]}
+  - {name: telemetry, period: 100, wcet: 5, cpu: 1, calls: [{server: can_bus, wcet: 2.0}]}
+```
+
+```
+$ chronoscope analyze examples/multicore_brake_by_wire.yaml
+task             cpu prio       T       C       D      B  remote       R   slack  C headroom  verdict
+brake_ctrl         0   60    5.00    0.70    5.00   0.00    2.20    3.70    1.30+     260.0%  ok
+stability          0   59   10.00    1.20   10.00   0.00    0.00    2.70    7.30+     420.8%  ok
+sensor_fusion      1   58   20.00    3.00   20.00   2.00    0.00    6.40   13.60+     520.0%  ok
+lane_keep          0   57   25.00    4.00   25.00   0.00    0.00    7.20   17.80+     335.0%  ok
+telemetry          1   56  100.00    7.00  100.00   0.00    0.00   11.80   88.20+    1456.0%  ok
+```
+
+brake_ctrl's `remote` 2.2 ms is its own 0.2 ms call plus one 2 ms telemetry
+request the driver may be finishing on CPU 1 (QNX boosts it across CPUs).
+stability no longer shares a CPU with the boosted driver, so it loses its 2 ms
+push-through blocking: its worst case drops from 4.90 ms (one CPU) to 2.70. On QEMU with two vCPUs every task stayed within its
+prediction or was an explained OVERRUN, and the timeline shows both CPUs: brake_ctrl on
+CPU 0, the driver serving it on CPU 1.
+
 ## Task-set format
 
 ```yaml
 system:
   name: brake_by_wire    # C identifier; names the generated program
-  cpu: 0                 # all tasks and servers pinned here (uniprocessor analysis)
+  cpu: 0                 # default CPU for tasks and servers
   duration_s: 3
   arch: x86_64           # or aarch64le (Raspberry Pi 5)
   release_jitter: auto   # ms; auto = target clock tick (measured from the trace)
@@ -174,6 +252,7 @@ servers:                 # optional: single-threaded QNX message-passing servers
   - name: can_bus
     priority: 30         # idle priority; serves at the caller's priority
     inherit: true        # false = _NTO_CHF_FIXED_PRIORITY
+    cpu: 1               # optional; clients on other CPUs make remote calls
 
 tasks:
   - name: brake_ctrl
@@ -182,6 +261,7 @@ tasks:
     deadline: 5          # optional, defaults to period (must be <= period)
     priority: auto       # optional; auto = deadline-monotonic from 60 down
     offset: 0            # optional first release offset, ms
+    cpu: 0               # optional: pin to a CPU (partitioned multicore)
     calls:               # optional: MsgSend()s per job, halfway through its work
       - {server: can_bus, wcet: 0.2}   # server-side work for this call
 
@@ -193,7 +273,7 @@ chains:                  # optional: cause-effect chains
 
 ## The analysis
 
-- **Response time** (fixed priority, one CPU):
+- **Response time** (fixed priority, per CPU):
   `w = C + B + Σ_hp ⌈(w + J)/T_j⌉·C_j`, `R = J + w`, where `C` includes the
   server work done for the task's calls.
 - **Release jitter J** = one QNX clock tick: periodic timers fire on tick
@@ -204,6 +284,12 @@ chains:                  # optional: cause-effect chains
 - **Fixed-priority servers**: calls run at the server's priority; while a client
   waits, every task above that priority can run — reported as priority
   inversion and added to the client's interference.
+- **Multicore** (partitioned): a remote call adds its own response time on the
+  server's CPU (server work at the caller's priority, the server CPU's higher
+  priorities and one lower-priority request in progress); on that CPU the call is
+  extra interference. A task suspended on a remote call is modelled for the
+  tasks below it as release jitter `R − C_local` (sound for self-suspension), and
+  the whole system is iterated to a fixed point (holistic analysis).
 - **Chains**: worst-case data age `Σ_all but last (T + R) + R_last` for unsynchronised
   periodic tasks.
 - **Overload**: once a task can miss, tasks below it get *no bound* rather than
@@ -225,6 +311,7 @@ job and splits its response time by who held the CPU:
 | `inv` | a lower-priority thread ran while we waited for a server: **priority inversion** |
 | `hp_sys` | other QNX threads at ≥ our priority — **not** in the model (kernel time reported separately) |
 | `late` | CPU idle or a lower-priority thread ran before the job got going: release delay (tick, VM) |
+| `remote` | waiting for a server on another CPU, which was running other modelled work (that CPU's timeline is used for the call) |
 
 Verdicts:
 
@@ -271,8 +358,9 @@ behind these design decisions.
 
 Working end to end on QNX 8.0 in QEMU (x86_64): analysis, code generation
 (compiles warning-free for x86_64 and aarch64le), deployment, tracing, trace
-parsing, verification, sweep and the HTML report. 58 tests (`pytest`), including
-synthetic-trace tests for blocking, push-through and priority inversion, and
+parsing, verification, sweep, the HTML report, partitioned multicore and
+instrumentation of your own code. 73 tests (`pytest`), including synthetic-trace
+tests for blocking, push-through, priority inversion and remote calls, and
 regression tests on the recorded QNX traces in `examples/traces/`.
 
 ### Roadmap
@@ -283,6 +371,8 @@ regression tests on the recorded QNX traces in `examples/traces/`.
 - [x] sensitivity sweep on the target
 - [x] HTML report with a predicted-vs-measured timeline
 - [x] CI gate on the analysis and on recorded traces
+- [x] verify your own code (instrumentation header)
+- [x] partitioned multicore with remote server calls
 - [ ] multi-threaded servers and nested calls (server → server)
 - [ ] run on Raspberry Pi 5 hardware
 

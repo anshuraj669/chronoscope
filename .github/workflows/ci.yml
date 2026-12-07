@@ -22,7 +22,8 @@ jobs:
       - name: analysis gate
         run: |
           for f in examples/three_tasks.yaml examples/car_controller.yaml examples/brake_by_wire.yaml \
-                   examples/codelab/drone_1_tasks.yaml examples/codelab/drone_2_server.yaml; do
+                   examples/codelab/drone_1_tasks.yaml examples/codelab/drone_2_server.yaml \
+                   examples/multicore_brake_by_wire.yaml examples/instrumented/flight.yaml; do
             chronoscope analyze "$f"
           done
           for f in examples/brake_by_wire_fixed_prio.yaml examples/codelab/drone_3_no_inheritance.yaml; do
@@ -35,6 +36,8 @@ jobs:
         run: |
           chronoscope verify examples/brake_by_wire.yaml examples/traces/brake_by_wire.trace.txt.xz
           chronoscope verify examples/codelab/drone_2_server.yaml examples/traces/drone.trace.txt.xz
+          chronoscope verify examples/multicore_brake_by_wire.yaml examples/traces/mc_brake_by_wire.trace.txt.xz
+          chronoscope verify examples/instrumented/flight.yaml examples/traces/flight.trace.txt.xz
           if chronoscope verify examples/brake_by_wire_fixed_prio.yaml examples/traces/brake_by_wire_fixed.trace.txt.xz; then
             echo "expected the fixed-priority trace to be rejected"; exit 1
           fi

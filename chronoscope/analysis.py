@@ -67,6 +67,7 @@ class TaskResult:
     unbounded: bool = False     # a higher-priority task can overrun its period: its
                                 # backlog makes this task's response time unbounded
                                 # by this analysis
+    remote: float = 0.0         # worst time waiting for servers on other CPUs
 
     @property
     def slack(self) -> float | None:
@@ -135,13 +136,29 @@ def ceilings(system: System) -> dict[str, int]:
     return out
 
 
+def local_cost(system: System, t: Task) -> float:
+    """CPU demand of a job on its own CPU: own work + calls to servers there."""
+    return t.wcet + sum(c.wcet for c in t.calls if system.call_cpu(c) == t.cpu)
+
+
+def remote_calls(system: System, t: Task) -> list:
+    return [c for c in t.calls if system.call_cpu(c) != t.cpu]
+
+
+def exec_prio(system: System, t: Task, call) -> int:
+    """Priority the server runs this call at."""
+    s = system.server(call.server)
+    return t.priority if s.inherit else s.priority
+
+
 def blocking(system: System, task: Task) -> float:
-    """Worst-case blocking of `task` by lower-priority tasks' server calls."""
+    """Worst-case blocking of `task` on its own CPU by lower-priority tasks'
+    calls to servers on that CPU (one call per server)."""
     ceil = ceilings(system)
     mine = {c.server for c in task.calls}
     total = 0.0
     for s in system.servers:
-        if not (ceil[s.name] >= task.priority or s.name in mine):
+        if s.cpu != task.cpu or not (ceil[s.name] >= task.priority or s.name in mine):
             continue
         total += max((c.wcet for t in system.tasks if t.priority < task.priority
                       for c in t.calls if c.server == s.name), default=0.0)
@@ -150,44 +167,136 @@ def blocking(system: System, task: Task) -> float:
 
 def inversion_tasks(system: System, task: Task) -> list[Task]:
     """Lower-priority tasks that may run while `task` waits for a server that
-    does not inherit its priority."""
-    floors = [system.server(c.server).priority for c in task.calls
-              if not system.server(c.server).inherit and system.server(c.server).priority < task.priority]
-    if not floors:
-        return []
-    lo = min(floors)
-    return [t for t in system.tasks if lo < t.priority < task.priority]
+    does not inherit its priority (on the server's CPU)."""
+    out = []
+    for c in task.calls:
+        s = system.server(c.server)
+        if s.inherit or s.priority >= task.priority:
+            continue
+        out += [t for t in system.on_cpu(s.cpu) if s.priority < t.priority < task.priority
+                and t is not task and t not in out]
+    return out
 
 
 def analyze(system: System, jitter: float | None = None) -> Analysis:
     """Analyse `system`. `jitter` (ms) overrides the system's release jitter,
-    e.g. with the clock period measured on the target."""
+    e.g. with the clock period measured on the target.
+
+    Partitioned multicore: each CPU is analysed on its own. A call to a server
+    on another CPU is a *remote* call: the client suspends while the server
+    runs there (at the client's priority, with priority inheritance), so the
+    call's own response time on the server's CPU is added to the client's, and
+    the server work appears on that CPU as extra interference. A suspending
+    task delays lower-priority tasks on its CPU less regularly than a periodic
+    one; it is modelled soundly as release jitter R - C_local. Response times
+    and jitters depend on each other across CPUs, so the analysis iterates to a
+    fixed point (holistic analysis).
+    """
     j = system.jitter if jitter is None else jitter
     order = system.by_priority()
     _check_distinct_priorities(order)
+    loc = {t.name: local_cost(system, t) for t in order}
+    rem = {t.name: remote_calls(system, t) for t in order}
+    # remote work landing on each CPU: (client, call, exec priority)
+    landing = {cpu: [(t, c, exec_prio(system, t, c)) for t in order for c in rem[t.name]
+                     if system.call_cpu(c) == cpu] for cpu in system.cpus}
 
-    results = []
-    overload = False
-    for i, t in enumerate(order):
-        inv = inversion_tasks(system, t)
-        if overload:
-            # RTA assumes every higher-priority job finishes within its period.
-            # Once one can miss, its backlog carries into later windows and no
-            # finite bound follows from this analysis.
-            results.append(TaskResult(task=t, response=None, schedulable=False,
-                                      blocking=blocking(system, t), inversion=tuple(x.name for x in inv),
-                                      unbounded=True))
-            continue
-        interf = order[:i] + inv
-        b = blocking(system, t)
-        r = rta(t.cost, j, [(h.cost, h.period, j) for h in interf], t.deadline, b)
-        ok = r is not None and r <= t.deadline + _EPS
-        overload = overload or not ok
-        results.append(TaskResult(task=t, response=r, schedulable=ok, blocking=b,
-                                  inversion=tuple(x.name for x in inv)))
+    # start from the smallest possible response times and iterate upwards
+    resp: dict[str, float | None] = {
+        t.name: j + loc[t.name] + sum(c.wcet for c in rem[t.name]) for t in order}
+    results: list[TaskResult] = []
+    for _ in range(100):
+        results = _analyze_round(system, order, j, loc, rem, landing, resp)
+        new = {r.task.name: r.response for r in results}
+        if new == resp:
+            break
+        resp = new
     by_name = {r.task.name: r for r in results}
+    results = [by_name[t.name] for t in order]
     chains = tuple(ChainResult(c, chain_latency(c, system, by_name)) for c in system.chains)
     return Analysis(system=system, results=tuple(results), jitter=j, chains=chains)
+
+
+def _analyze_round(system, order, j, loc, rem, landing, resp):
+    def jit(t: Task) -> float | None:
+        """Release jitter of t as an interferer (self-suspension as jitter)."""
+        if not rem[t.name]:
+            return j
+        r = resp[t.name]
+        return None if r is None else max(j, r - loc[t.name])
+
+    def remote_jit(t: Task, call) -> float | None:
+        r = resp[t.name]
+        return None if r is None else j + max(0.0, r - call.wcet)
+
+    def remote_response(t: Task, call) -> float | None:
+        """Response time of one remote call on the server's CPU."""
+        s = system.server(call.server)
+        p = exec_prio(system, t, call)
+        interf = []
+        for x in system.on_cpu(s.cpu):
+            if x.priority > p:
+                jx = jit(x)
+                if jx is None:
+                    return None
+                interf.append((loc[x.name], x.period, jx))
+        for y, c2, ep in landing[s.cpu]:
+            if y is t:
+                continue
+            competes = (y.priority > t.priority) if c2.server == call.server else ep > p
+            if competes:
+                jy = remote_jit(y, c2)
+                if jy is None:
+                    return None
+                interf.append((c2.wcet, y.period, jy))
+        b = max((c2.wcet for y in system.tasks if y is not t and y.priority < t.priority
+                 for c2 in y.calls if c2.server == call.server), default=0.0)
+        return rta(call.wcet, 0.0, interf, t.deadline, b)
+
+    results = []
+    for cpu in system.cpus:
+        overload = False
+        local = system.on_cpu(cpu)
+        for i, t in enumerate(local):
+            inv = inversion_tasks(system, t)
+            b = blocking(system, t)
+            if overload:
+                # RTA assumes every higher-priority job finishes within its
+                # period. Once one can miss, its backlog carries into later
+                # windows and no finite bound follows from this analysis.
+                results.append(TaskResult(task=t, response=None, schedulable=False, blocking=b,
+                                          inversion=tuple(x.name for x in inv), unbounded=True))
+                continue
+            interf, unbounded = [], False
+            for h in local[:i] + [x for x in inv if x.cpu == cpu]:
+                jh = jit(h)
+                if jh is None:
+                    unbounded = True
+                    break
+                interf.append((loc[h.name], h.period, jh))
+            for y, c, ep in landing[cpu]:
+                if ep > t.priority and not unbounded:
+                    jy = remote_jit(y, c)
+                    if jy is None:
+                        unbounded = True
+                        break
+                    interf.append((c.wcet, y.period, jy))
+            if unbounded:
+                results.append(TaskResult(task=t, response=None, schedulable=False, blocking=b,
+                                          inversion=tuple(x.name for x in inv), unbounded=True))
+                overload = True
+                continue
+            rr = [remote_response(t, c) for c in rem[t.name]]
+            if any(x is None for x in rr):
+                r = None
+            else:
+                r = rta(loc[t.name] + sum(rr), j, interf, t.deadline, b)
+            ok = r is not None and r <= t.deadline + _EPS
+            overload = overload or not ok
+            results.append(TaskResult(task=t, response=r, schedulable=ok, blocking=b,
+                                      inversion=tuple(x.name for x in inv),
+                                      remote=sum(x for x in rr if x is not None)))
+    return results
 
 
 def chain_latency(chain: Chain, system: System, results: dict[str, TaskResult]) -> float | None:
@@ -199,7 +308,9 @@ def chain_latency(chain: Chain, system: System, results: dict[str, TaskResult]) 
 
 def _check_distinct_priorities(order: list[Task]) -> None:
     # Equal priorities under SCHED_FIFO make the order depend on arrival, which
-    # plain RTA does not model. Refuse rather than give a wrong answer.
+    # plain RTA does not model. Refuse rather than give a wrong answer. (Server
+    # calls compare client priorities across CPUs, so keep them distinct
+    # system-wide.)
     seen = {}
     for t in order:
         if t.priority in seen:

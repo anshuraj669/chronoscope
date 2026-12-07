@@ -7,6 +7,8 @@
   sweep    tasks.yaml --task T --host IP   run at several WCET scales around the
                                       predicted breaking point (fault injection)
   verify   tasks.yaml trace.txt       verify an existing traceprinter output
+  header   tasks.yaml -o build/       instrumentation header for your own QNX code
+           (then: build/run --source app.c, or run --binary prog)
 
 Exit status: 0 = schedulable and the target agrees; 1 = not schedulable, or the
 target contradicts the analysis (sweep: a miss the analysis did not predict);
@@ -19,7 +21,7 @@ import shlex
 import sys
 from pathlib import Path
 
-from . import __version__, analysis, codegen, html_report, report, target, trace, verify
+from . import __version__, analysis, codegen, html_report, instrument, report, target, trace, verify
 from .model import ModelError, load, parse_scale
 
 
@@ -48,11 +50,32 @@ def cmd_generate(args) -> int:
     return 0
 
 
+def _program(system, args, out: Path) -> Path:
+    """The program to run: the user's binary, the user's sources built against
+    the instrumentation header, or the generated one."""
+    if getattr(args, "binary", None):
+        exe = Path(args.binary)
+        if not exe.is_file():
+            raise FileNotFoundError(f"--binary {exe} not found")
+        return exe
+    if getattr(args, "source", None):
+        h = instrument.write_header(system, out)
+        return target.build_sources([Path(x) for x in args.source], h.parent, out / system.name,
+                                    system.arch)
+    return target.build(codegen.write(system, out), system.arch)
+
+
 def cmd_build(args) -> int:
     system, _ = _load(args)
-    c = codegen.write(system, args.out)
-    exe = target.build(c, system.arch)
+    exe = _program(system, args, Path(args.out))
     print(f"built {exe} ({system.arch})")
+    return 0
+
+
+def cmd_header(args) -> int:
+    system, _ = _load(args)
+    h = instrument.write_header(system, args.out)
+    print(f"wrote {h}: #include it, #define CHRONO_IMPLEMENTATION in one .c file")
     return 0
 
 
@@ -103,7 +126,10 @@ def _run_traced(system, scale, args, exe: Path, tgt, out: Path, tag: str = "") -
 def cmd_run(args) -> int:
     system, scale = _load(args)
     out = Path(args.out)
-    exe = target.build(codegen.write(system, out), system.arch)
+    out.mkdir(parents=True, exist_ok=True)
+    if scale and (args.source or args.binary):
+        raise ModelError("--scale needs the generated program; it cannot change your own code")
+    exe = _program(system, args, out)
     txt = _run_traced(system, scale, args, exe, _target(args), out)
     return _verify_and_print(system, scale, txt, out, args.json)
 
@@ -205,13 +231,27 @@ def main(argv=None) -> int:
     common(sp)
     sp.set_defaults(func=cmd_generate)
 
+    def program_opts(sp, binary=True):
+        sp.add_argument("--source", nargs="+", metavar="FILE.c",
+                        help="your own QNX C sources, instrumented with the header from "
+                             "'chronoscope header' (built against it automatically)")
+        if binary:
+            sp.add_argument("--binary", metavar="PROG",
+                            help="your own already-built, instrumented QNX program")
+
     sp = sub.add_parser("build", help="generate and compile with qcc")
     common(sp)
+    program_opts(sp, binary=False)
     sp.set_defaults(func=cmd_build)
+
+    sp = sub.add_parser("header", help="instrumentation header for your own QNX code")
+    common(sp)
+    sp.set_defaults(func=cmd_header)
 
     sp = sub.add_parser("run", help="build, run on target under tracelogger, verify")
     common(sp, scale=True)
     target_opts(sp)
+    program_opts(sp)
     sp.add_argument("--json", action="store_true")
     sp.set_defaults(func=cmd_run)
 

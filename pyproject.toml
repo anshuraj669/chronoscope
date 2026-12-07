@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "chronoscope"
-version = "0.3.0"
+version = "0.4.0"
 description = "Prove a QNX 8.0 real-time design meets its deadlines: analysis -> generated code -> kernel-trace verification"
 readme = "README.md"
 license = "Apache-2.0"

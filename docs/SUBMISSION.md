@@ -39,12 +39,19 @@ chains, Chronoscope:
    each task's worst job drawn thread by thread;
 6. **sweeps** a task's WCET on the target around the predicted breaking point
    (fault injection), and gates CI on the analysis and on recorded traces.
+7. **verifies your own code**: `chronoscope header` generates a C header with
+   the task table and a small runtime (release timers, priorities, CPU pinning,
+   trace events); four calls per task loop and `run --source app.c` checks
+   hand-written QNX code against the same budget and reports how much of each
+   WCET it used;
+8. **handles multicore**: tasks and servers pinned to CPUs, with remote calls to
+   servers on other CPUs analysed holistically and traced on the server's CPU.
 
 ## How we built it
 
 Python on the host (analysis, code generation, trace parsing, verification,
 report), generated C on QNX 8.0. Developed against the QNX SDP 8.0 QEMU
-target (`mkqnximage`, KVM) with the QNX VS Code toolkit. 58 tests, including
+target (`mkqnximage`, KVM, two vCPUs) with the QNX VS Code toolkit. 73 tests, including
 synthetic kernel traces for blocking and inversion, and regression tests on
 real traces recorded on QNX.
 
@@ -89,7 +96,7 @@ attribution: saying *why* a job was late. A number alone doesn't tell you that.
 - Run on a Raspberry Pi 5 for real-hardware numbers (the generated code already
   compiles for aarch64le).
 - Multi-threaded server pools and nested server calls.
-- Read WCETs from the user's own instrumented code instead of synthetic work.
+- Global (non-partitioned) multicore scheduling.
 
 ## Built with
 
@@ -98,6 +105,6 @@ mkqnximage (QEMU/KVM) · QNX VS Code toolkit · Python · C · GitHub Actions
 
 ## Links
 
-- Repository: `<github url>`
+- Repository: https://github.com/anshuraj669/chronoscope
 - Codelab: `docs/codelab.md`
 - Demo video: `<youtube url>`

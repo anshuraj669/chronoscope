@@ -84,3 +84,27 @@ def test_recorded_chain_data_age_within_bound(tmp_path):
     assert ch["predicted_ms"] == 33.0                  # (20 + 9) + 4
     assert 20 < ch["max_latency_ms"] <= ch["predicted_ms"]
     assert ch["verdict"] == "PASS"
+
+
+def test_recorded_multicore_run(tmp_path):
+    rc = main(["verify", str(ROOT / "examples" / "multicore_brake_by_wire.yaml"),
+               str(TRACES / "mc_brake_by_wire.trace.txt.xz"), "-o", str(tmp_path)])
+    assert rc == 0
+    rep = json.loads((tmp_path / "mc_brake_by_wire.report.json").read_text())
+    brake = next(t for t in rep["tasks"] if t["name"] == "brake_ctrl")
+    assert brake["cpu"] == 0 and brake["verdict"] == "PASS"
+    assert brake["max_inversion_ms"] < 0.25
+    page = (tmp_path / "mc_brake_by_wire.report.html").read_text()
+    d = payload(page)
+    assert d["multicore"] and d["cpus"] == [0, 1]
+    assert "can_bus" in d["rows"] and d["row_cpu"][d["rows"].index("can_bus")] == 1
+
+
+def test_recorded_instrumented_code_run(tmp_path):
+    rc = main(["verify", str(ROOT / "examples" / "instrumented" / "flight.yaml"),
+               str(TRACES / "flight.trace.txt.xz"), "-o", str(tmp_path)])
+    assert rc == 0
+    rep = json.loads((tmp_path / "flight.report.json").read_text())
+    assert rep["calibration_units_per_us"] is None           # not a generated program
+    assert all(t["verdict"] == "PASS" for t in rep["tasks"])
+    assert any(f.startswith("Measured execution stayed within every WCET budget") for f in rep["findings"])

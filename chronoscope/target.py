@@ -33,6 +33,16 @@ def build(c_path: Path, arch: str = "x86_64") -> Path:
     return out
 
 
+def build_sources(sources: list[Path], include_dir: Path, out: Path, arch: str = "x86_64") -> Path:
+    """Compile the user's own C sources against the generated header."""
+    srcs = " ".join(shlex.quote(str(Path(x).resolve())) for x in sources)
+    p = _sdp_bash(f"qcc -Vgcc_nto{arch} -O2 -Wall -I {shlex.quote(str(include_dir.resolve()))} "
+                  f"-o {shlex.quote(str(out.resolve()))} {srcs} -lm")
+    if p.returncode != 0:
+        raise TargetError(f"qcc failed:\n{p.stdout}{p.stderr}")
+    return out
+
+
 def traceprinter(kev: Path, txt: Path) -> Path:
     p = _sdp_bash(f"traceprinter -f {shlex.quote(str(kev))}")
     if p.returncode != 0 or "TRACE_CYCLES_PER_SEC" not in p.stdout:

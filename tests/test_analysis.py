@@ -161,3 +161,44 @@ def test_tasks_below_an_overloaded_task_have_no_bound():
     ra, rb, rc = a.results
     assert ra.schedulable and not rb.schedulable and not rb.unbounded
     assert rc.response is None and rc.unbounded    # b's backlog: no valid bound for c
+
+
+# --- partitioned multicore ----------------------------------------------------
+
+def dual(inherit=True):
+    """CPU0: hi (calls bus on CPU1), lo0.  CPU1: x, server bus."""
+    return from_dict({
+        "system": {"name": "t", "release_jitter": 0},
+        "servers": [{"name": "bus", "priority": 10, "inherit": inherit, "cpu": 1}],
+        "tasks": [
+            {"name": "hi", "period": 10, "wcet": 1, "priority": 60, "cpu": 0,
+             "calls": [{"server": "bus", "wcet": 1}]},
+            {"name": "x", "period": 5, "wcet": 1, "priority": 50, "cpu": 1},
+            {"name": "lo0", "period": 20, "wcet": 4, "priority": 40, "cpu": 0},
+        ]})
+
+
+def test_multicore_remote_call():
+    s = dual()
+    assert s.cpus == [0, 1] and s.multicore
+    a = analysis.analyze(s)
+    hi, x, lo0 = (a.result(n) for n in ("hi", "x", "lo0"))
+    # hi: own 1 + remote call 1 (runs on CPU1 at prio 60, nothing above it)
+    assert hi.remote == 1 and hi.response == 2
+    # x on CPU1 is preempted by the bus serving hi at prio 60 (jitter R_hi - 1 = 1)
+    assert x.response == 2
+    # lo0 on CPU0 sees hi's local 1 ms with suspension jitter 1: w = 4 + 1 = 5
+    assert lo0.response == 5
+    assert a.schedulable
+
+
+def test_multicore_fixed_priority_remote_server_inverts():
+    a = analysis.analyze(dual(inherit=False))
+    hi = a.result("hi")
+    assert hi.inversion == ("x",)          # x (CPU1, prio 50) runs before the bus (10)
+    assert hi.remote == 2 and hi.response == 3
+
+
+def test_cpu_validation():
+    with pytest.raises(ModelError, match="cpu"):
+        from_dict({"tasks": [{"name": "a", "period": 10, "wcet": 1, "cpu": -1}]})

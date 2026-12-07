@@ -66,6 +66,7 @@ class Job:
     hp_kernel_ms: float = 0.0    # part of hp_sys spent in the kernel (procnto, pid 1)
     inversion_ms: float = 0.0
     late_ms: float = 0.0
+    remote_ms: float = 0.0       # waiting for a server on another CPU (modelled)
     overrun_ms: float = 0.0      # own run beyond modelled work
     external_ms: float = 0.0
 
@@ -99,6 +100,7 @@ class TaskVerdict:
     blocking_ms: float = 0.0     # modelled B
     unbounded: bool = False      # analysis gave no bound (higher-priority overload)
     skipped: int = 0             # releases with no job (timer expiries collapsed)
+    cpu: int = 0
 
     @property
     def n(self) -> int:
@@ -125,6 +127,8 @@ class TaskVerdict:
     def max_own(self): return self._max("own_ms")
     @property
     def max_late(self): return self._max("late_ms")
+    @property
+    def max_remote(self): return self._max("remote_ms")
     @property
     def max_unmodelled(self): return self._max("unmodelled_ms")
 
@@ -220,6 +224,10 @@ class Report:
                 and all(c.verdict in good | {"NO-DATA"} for c in self.chains))
 
     @property
+    def multicore(self) -> bool:
+        return len({t.cpu for t in self.tasks}) > 1 or any(t.max_remote for t in self.tasks)
+
+    @property
     def noisy_job_ratio(self) -> float:
         """Share of jobs that lost more than the tolerance to external causes."""
         jobs = [j for t in self.tasks for j in t.jobs]
@@ -261,6 +269,10 @@ class Report:
                 out.append(f"'{t.name}' was blocked by a server for {t.max_blocked:.2f} ms, more than "
                            f"the modelled B = {t.blocking_ms:.2f} ms (a lower-priority call ran long).")
         sug = self.wcet_suggestions()
+        if self.calibration is None and not sug and any(t.n for t in self.tasks):
+            # the user's own instrumented code: how much of each budget it used
+            used = ", ".join(f"{t.name} {t.max_own / t.wcet_ms:.0%}" for t in self.tasks if t.n)
+            out.append(f"Measured execution stayed within every WCET budget (worst job: {used}).")
         if sug:
             parts = ", ".join(f"{n} {self._task(n).wcet_ms:g} -> {v:.2f}" for n, v in sug.items())
             out.append(f"Observed execution times exceed the model (WCET per job incl. server work): "
@@ -321,9 +333,11 @@ class TraceIndex:
         if trace.release0 is None:
             raise ValueError("trace has no Chronoscope release marker; was it recorded "
                              "while the generated program ran?")
-        self.tl = trace.timelines.get(system.cpu)
-        if self.tl is None:
-            raise ValueError(f"trace has no scheduling events for CPU {system.cpu}")
+        self.tls = trace.timelines
+        missing = [c for c in system.cpus if c not in self.tls]
+        if missing:
+            raise ValueError(f"trace has no scheduling events for CPU {', '.join(map(str, missing))}")
+        self.tl = self.tls[system.cpu]
         self.system, self.trace = system, trace
         cps = trace.cycles_per_sec
         self.cyc = lambda ms: int(round(ms * cps / 1000.0))
@@ -346,7 +360,7 @@ class TraceIndex:
                 elif kind == 2:
                     self.ends[(idx, d0)] = t
                 elif kind == 3:
-                    self.call_b.setdefault((idx, d0), []).append(t)
+                    self.call_b.setdefault((idx, d0), []).append((t, d1))
                 elif kind == 4:
                     self.call_e.setdefault((idx, d0), []).append(t)
         self.by_index = {t.index: t for t in system.tasks}
@@ -354,13 +368,21 @@ class TraceIndex:
         self.thread_server = {th: idx - SERVER_THREAD_BASE for idx, th in trace.task_threads.items()
                               if idx > SERVER_THREAD_BASE}
         self.services = {s: _Intervals(v) for s, v in service.items()}
+        self.server_by_index = {s.index: s for s in system.servers}
 
     def release(self, task, k: int) -> int:
         return self.trace.release0 + self.cyc(task.offset + k * task.period)
 
-    def calls(self, task, k: int) -> _Intervals:
-        return _Intervals([(b, e, 0) for b, e in zip(self.call_b.get((task.index, k), []),
-                                                     self.call_e.get((task.index, k), []))])
+    def calls(self, task, k: int, remote: bool | None = None) -> _Intervals:
+        """The job's server calls, labelled with the server index; remote=True/False
+        keeps only calls to servers on other CPUs / on the task's CPU."""
+        out = []
+        for (b, srv), e in zip(self.call_b.get((task.index, k), []), self.call_e.get((task.index, k), [])):
+            sv = self.server_by_index.get(srv)
+            is_remote = sv is not None and sv.cpu != task.cpu
+            if remote is None or remote == is_remote:
+                out.append((b, e, srv))
+        return _Intervals(out)
 
     def client_at(self, seg, a: int, b: int):
         """For a server thread's segment: (client index or None, lo, hi) pieces."""
@@ -372,11 +394,41 @@ class TraceIndex:
     def attribute(self, task, k: int, a: int, b: int):
         """Split [a, b) from the point of view of job k of `task`.
         Yields (category, segment, lo, hi); category is one of
-        own, hp_task, blocked, hp_sys, inv, late."""
+        own, hp_task, blocked, hp_sys, inv, late, remote. While the job waits
+        for a server on another CPU, that CPU's timeline is used."""
+        remote = self.calls(task, k, remote=True)
+        local = self.calls(task, k, remote=False)
+        for srv, pa, pb in remote.split(a, b):
+            if srv is None:
+                yield from self._local(task, local, pa, pb)
+            else:
+                yield from self._remote(task, self.server_by_index[srv], pa, pb)
+
+    def _remote(self, task, server, a: int, b: int):
+        """The job waits for `server` on another CPU during [a, b)."""
+        for seg, _c in self.tls[server.cpu].overlap(a, b):
+            lo, hi = max(a, seg.start), min(b, seg.end)
+            th = (seg.pid, seg.tid)
+            pieces = self.client_at(seg, lo, hi)
+            if pieces is not None:
+                for client, pa, pb in pieces:
+                    if client is None or client == task.index:
+                        yield "own", seg, pa, pb
+                    else:
+                        yield "remote", seg, pa, pb      # other clients: in the call's response time
+                continue
+            ours = th in self.thread_task
+            if seg.idle:
+                yield "remote", seg, lo, hi              # cross-CPU wake-up latency
+            elif seg.prio >= task.priority:
+                yield ("remote" if ours else "hp_sys"), seg, lo, hi
+            else:
+                yield "inv", seg, lo, hi                 # lower priority ran while we waited
+
+    def _local(self, task, calls: _Intervals, a: int, b: int):
         me = self.trace.task_threads.get(task.index)
-        calls = self.calls(task, k)
         by_index = self.by_index
-        for seg, _c in self.tl.overlap(a, b):
+        for seg, _c in self.tls[task.cpu].overlap(a, b):
             lo, hi = max(a, seg.start), min(b, seg.end)
             th = (seg.pid, seg.tid)
             pieces = self.client_at(seg, lo, hi)
@@ -401,14 +453,15 @@ def verify(analysis: Analysis, trace: Trace, scale: dict[str, float] | None = No
     ix = TraceIndex(system, trace)
     starts, ends, by_index, cyc = ix.starts, ix.ends, ix.by_index, ix.cyc
     field_of = {"own": "own_ms", "hp_task": "hp_task_ms", "blocked": "blocked_ms",
-                "hp_sys": "hp_sys_ms", "inv": "inversion_ms", "late": "late_ms"}
+                "hp_sys": "hp_sys_ms", "inv": "inversion_ms", "late": "late_ms",
+                "remote": "remote_ms"}
 
     # Pass 1: split every job window by CPU owner.
     verdicts: list[TaskVerdict] = []
     for res in analysis.results:            # highest priority first
         task = res.task
         v = TaskVerdict(task.name, task.priority, task.period, task.cost, task.deadline,
-                        res.response, blocking_ms=res.blocking, unbounded=res.unbounded)
+                        res.response, blocking_ms=res.blocking, unbounded=res.unbounded, cpu=task.cpu)
         prev_end = 0
         ks = sorted(kk for (ii, kk) in ends if ii == task.index)
         # releases with no job in the trace count as misses

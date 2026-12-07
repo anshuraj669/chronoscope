@@ -4,7 +4,7 @@ All times in the YAML are milliseconds (floats allowed).
 
     system:
       name: car_controller
-      cpu: 0            # CPU the task set is pinned to (uniprocessor analysis)
+      cpu: 0            # default CPU for tasks and servers (each may set its own)
       duration_s: 3     # how long the generated program runs
       arch: x86_64      # x86_64 | aarch64le
       release_jitter: auto  # ms, or 'auto' = the target's clock tick (QNX timers
@@ -16,6 +16,8 @@ All times in the YAML are milliseconds (floats allowed).
         deadline: 5     # optional, defaults to period (must be <= period)
         priority: auto  # optional: auto (deadline-monotonic) or an int 1..254
         offset: 0       # optional first-release offset
+        cpu: 0          # optional: the CPU this task is pinned to (partitioned
+                        # multicore; default system.cpu)
         calls:          # optional: synchronous QNX messages (MsgSend) per job
           - {server: can_bus, wcet: 0.2}   # server-side work done for this call
 
@@ -24,6 +26,7 @@ All times in the YAML are milliseconds (floats allowed).
         priority: 25    # priority while idle; while serving it runs at the
                         # client's priority (QNX priority inheritance)
         inherit: true   # false = channel created with _NTO_CHF_FIXED_PRIORITY
+        cpu: 1          # optional; clients on other CPUs make remote calls
 
     chains:             # optional: cause-effect chains (a job reads its input
       - name: steering  # when it starts and publishes its output when it ends)
@@ -51,6 +54,7 @@ SYSTEM_DAEMON_PRIO = 21
 _NAME = re.compile(r"^[A-Za-z_][A-Za-z0-9_]{0,30}$")
 MAX_SERVERS = 9
 MAX_CALLS = 8
+MAX_CPU = 31
 
 
 class ModelError(ValueError):
@@ -69,6 +73,7 @@ class Server:
     priority: int          # base priority (while waiting for messages)
     inherit: bool = True   # QNX default: run at the sending client's priority
     index: int = 0         # 1-based
+    cpu: int = 0
 
 
 @dataclass(frozen=True)
@@ -88,6 +93,7 @@ class Task:
     offset: float = 0.0    # ms
     index: int = 0         # 1-based id used in trace events
     calls: tuple[Call, ...] = ()
+    cpu: int = 0
 
     @property
     def cost(self) -> float:
@@ -110,6 +116,22 @@ class System:
     source: str | None = field(default=None, compare=False)
     servers: tuple[Server, ...] = ()
     chains: tuple[Chain, ...] = ()
+
+    @property
+    def cpus(self) -> list[int]:
+        """CPUs in use, sorted."""
+        return sorted({t.cpu for t in self.tasks} | {s.cpu for s in self.servers})
+
+    @property
+    def multicore(self) -> bool:
+        return len(self.cpus) > 1
+
+    def on_cpu(self, cpu: int) -> list[Task]:
+        """Tasks pinned to `cpu`, highest priority first."""
+        return [t for t in self.by_priority() if t.cpu == cpu]
+
+    def call_cpu(self, call: "Call") -> int:
+        return self.server(call.server).cpu
 
     @property
     def jitter(self) -> float:
@@ -174,13 +196,13 @@ def from_dict(doc: dict, source: str | None = None) -> System:
     arch = sysd.get("arch", "x86_64")
     if arch not in ARCHES:
         raise ModelError(f"system.arch must be one of {ARCHES}")
-    cpu = int(sysd.get("cpu", 0))
+    cpu = _cpu(sysd.get("cpu", 0), "system")
     duration = _num(sysd, "duration_s", "system", default=3.0)
     jitter = None
     if sysd.get("release_jitter", "auto") != "auto":
         jitter = _num(sysd, "release_jitter", "system", positive=False)
 
-    servers = _servers(doc.get("servers") or [])
+    servers = _servers(doc.get("servers") or [], cpu)
     raw = doc["tasks"]
     if not isinstance(raw, list) or not raw:
         raise ModelError("'tasks' must be a non-empty list")
@@ -215,7 +237,8 @@ def from_dict(doc: dict, source: str | None = None) -> System:
         if prio != "auto":
             _prio(prio, where)
         pending.append(dict(name=tname, period=period, wcet=wcet, deadline=deadline,
-                            offset=offset, priority=prio, index=i, calls=calls))
+                            offset=offset, priority=prio, index=i, calls=calls,
+                            cpu=_cpu(td.get("cpu", cpu), where)))
 
     _assign_priorities(pending)
     tasks = tuple(Task(**p) for p in pending)
@@ -234,7 +257,13 @@ def _prio(v, where: str) -> int:
     return v
 
 
-def _servers(raw) -> tuple[Server, ...]:
+def _cpu(v, where: str) -> int:
+    if isinstance(v, bool) or not isinstance(v, int) or not 0 <= v <= MAX_CPU:
+        raise ModelError(f"{where}: cpu must be an integer 0..{MAX_CPU}")
+    return v
+
+
+def _servers(raw, default_cpu: int = 0) -> tuple[Server, ...]:
     if not isinstance(raw, list):
         raise ModelError("'servers' must be a list")
     if len(raw) > MAX_SERVERS:
@@ -253,7 +282,8 @@ def _servers(raw) -> tuple[Server, ...]:
         inherit = sd.get("inherit", True)
         if not isinstance(inherit, bool):
             raise ModelError(f"server '{name}': 'inherit' must be true or false")
-        out.append(Server(name, _prio(sd.get("priority"), f"server '{name}'"), inherit, i))
+        out.append(Server(name, _prio(sd.get("priority"), f"server '{name}'"), inherit, i,
+                          _cpu(sd.get("cpu", default_cpu), f"server '{name}'")))
     return tuple(out)
 
 

@@ -75,6 +75,18 @@ it changed in the design; items 7-13 come from running the full pipeline.
     against a "bound" of 73 ms. Tasks below a task that can miss now get
     *no bound* instead of a wrong one.
 
+14. **Priority inheritance works across CPUs, with a wake-up cost.** A
+    client on CPU 0 sending to a server pinned to CPU 1 gets served there at
+    its own priority; the trace shows ~0.1 ms between the send and the server
+    running on CPU 1 (the inter-processor interrupt and the reschedule), during
+    which CPU 1 still runs whatever was there. Below the 0.25 ms tolerance,
+    but visible in the timeline.
+15. **Real code is not the budget.** The hand-written flight controller used 35–42 %
+    of its WCET budgets; growing one workload made it need 1.52 ms against a
+    1 ms budget while every response time still met its (pessimistic)
+    prediction. A PASS alone would have hidden that, so the result now says
+    "over budget" whenever measured execution exceeds a declared WCET.
+
 ## Gotchas
 
 - `ThreadCtl(_NTO_TCTL_RUNMASK, ...)` is per thread: pin every task thread.
