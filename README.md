@@ -18,11 +18,10 @@ Chronoscope closes that loop:
 
 Category: **Developer Tooling & Host Tools** (QNX Everywhere hackathon).
 
-**New here? Start with the [codelab](docs/codelab.md)** (45 min, no hardware):
+**New here? Start with the [codelab](docs/codelab.md)** (about 60 min, no hardware needed):
 describe a quadcopter flight controller, run it on QNX 8.0, and catch a priority
 inversion in the kernel trace. No QNX target at hand? The recorded traces in
-[`examples/traces/`](examples/traces/) work offline, and `scripts/demo.sh` walks
-through the whole story.
+[`examples/traces/`](examples/traces/) work offline with `chronoscope verify`.
 
 ## Quick start
 
@@ -351,7 +350,6 @@ behind these design decisions.
 
 - [docs/codelab.md](docs/codelab.md): step-by-step tutorial
 - [docs/trace-feasibility.md](docs/trace-feasibility.md): what the QNX kernel trace taught us
-- [docs/demo-video.md](docs/demo-video.md) and `scripts/demo.sh`: the demo
 - [docs/SUBMISSION.md](docs/SUBMISSION.md): project write-up
 
 ## Status
